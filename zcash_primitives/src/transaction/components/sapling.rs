@@ -397,6 +397,27 @@ pub(crate) fn read_v4_components<R: Read>(
         #[allow(clippy::redundant_closure)]
         let so: Vec<OutputDescription<GrothProofBytes>> =
             Vector::read(&mut reader, |r| read_output_v4(r))?;
+
+        // # Consensus
+        //
+        // > [Sapling upgrade onward] If effectiveVersion = 4 and there are no Spend
+        // > descriptions or Output descriptions, then valueBalanceSapling MUST be 0.
+        //
+        // <https://zips.z.cash/protocol/protocol.pdf#txnconsensus>
+        //
+        // The footnote to that rule notes that `valueBalanceSapling` is the value as encoded
+        // in the transaction, not the normalized pool balance. With no spends or outputs the
+        // bundle below is absent, so the value would otherwise be read and discarded, and the
+        // parsed transaction would not serialize back to the bytes it was read from. zcashd
+        // rejects this encoding in `CheckTransaction` ("tx.valueBalanceSapling has no
+        // sources or sinks"); reject it here so every parsed v4 transaction round-trips.
+        if ss.is_empty() && so.is_empty() && vb != ZatBalance::zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "valueBalanceSapling must be zero when there are no Sapling spends or outputs",
+            ));
+        }
+
         Ok((vb, ss, so))
     } else {
         Ok((ZatBalance::zero(), vec![], vec![]))

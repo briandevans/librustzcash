@@ -1508,3 +1508,97 @@ fn zip_0233() {
         );
     }
 }
+
+/// The serialized size of the header of a v4 transaction up to and including
+/// `valueBalanceSapling`: version (4) + versionGroupId (4) + empty `vin` (1) + empty `vout`
+/// (1) + nLockTime (4) + nExpiryHeight (4).
+#[cfg(test)]
+const V4_VALUE_BALANCE_OFFSET: usize = 4 + 4 + 1 + 1 + 4 + 4;
+
+/// Encodes a v4 transaction with no transparent inputs or outputs and no Sapling spends or
+/// outputs, carrying `value_balance` in `valueBalanceSapling`.
+#[cfg(test)]
+fn v4_empty_bundle_tx(value_balance: ZatBalance) -> Vec<u8> {
+    let tx = TransactionData::<Authorized>::from_parts(
+        TxVersion::V4,
+        BranchId::Canopy,
+        0,
+        0u32.into(),
+        None,
+        None,
+        None,
+        None,
+    )
+    .freeze()
+    .unwrap();
+
+    let mut bytes = tx_bytes(&tx);
+    // The tail is valueBalanceSapling, nSpendsSapling, nOutputsSapling and nJoinSplit.
+    assert_eq!(bytes.len(), V4_VALUE_BALANCE_OFFSET + 8 + 1 + 1 + 1);
+    assert_eq!(
+        &bytes[V4_VALUE_BALANCE_OFFSET..V4_VALUE_BALANCE_OFFSET + 8],
+        &[0; 8]
+    );
+    bytes[V4_VALUE_BALANCE_OFFSET..V4_VALUE_BALANCE_OFFSET + 8]
+        .copy_from_slice(&value_balance.to_i64_le_bytes());
+    bytes
+}
+
+/// Consensus requires `valueBalanceSapling` to be zero when there are no Sapling spends or
+/// outputs, because the bundle is then absent from the transaction and the value would
+/// otherwise be read and discarded (zcashd's `CheckTransaction` rejects it as
+/// "tx.valueBalanceSapling has no sources or sinks"). Rejecting it while parsing keeps every
+/// parsed transaction's serialization byte-identical to its encoding.
+#[test]
+fn v4_empty_sapling_bundle_requires_zero_value_balance() {
+    // The zero encoding parses, and re-serializes to exactly the bytes that were read.
+    let zero = v4_empty_bundle_tx(ZatBalance::zero());
+    let tx = Transaction::read(&zero[..], BranchId::Canopy).unwrap();
+    assert!(tx.sapling_bundle().is_none());
+    assert_eq!(tx_bytes(&tx), zero);
+
+    use alloc::string::ToString;
+
+    for value_balance in [
+        ZatBalance::from_i64(1).unwrap(),
+        ZatBalance::from_i64(-1).unwrap(),
+    ] {
+        let err = Transaction::read(&v4_empty_bundle_tx(value_balance)[..], BranchId::Canopy)
+            .unwrap_err();
+        assert_eq!(err.kind(), corez::io::ErrorKind::InvalidData);
+        assert_eq!(
+            err.to_string(),
+            "valueBalanceSapling must be zero when there are no Sapling spends or outputs"
+        );
+    }
+}
+
+/// A Sapling bundle that is present (any spends or any outputs) keeps its
+/// `valueBalanceSapling`, including for output-only v4 transactions, whose value balance is
+/// normally nonzero.
+#[test]
+fn v4_present_sapling_bundles_keep_their_value_balance() {
+    let mut output_only = 0;
+    for vector in self::data::zip_0243::make_test_vectors() {
+        let Ok(tx) = Transaction::read(&vector.tx[..], vector.consensus_branch_id) else {
+            continue;
+        };
+        if tx.version() != TxVersion::V4 {
+            continue;
+        }
+
+        assert_eq!(tx_bytes(&tx), vector.tx);
+
+        if let Some(bundle) = tx.sapling_bundle()
+            && bundle.shielded_spends().is_empty()
+            && !bundle.shielded_outputs().is_empty()
+        {
+            assert_ne!(*bundle.value_balance(), ZatBalance::zero());
+            output_only += 1;
+        }
+    }
+    assert!(
+        output_only > 0,
+        "the ZIP 243 vectors must exercise an output-only v4 bundle"
+    );
+}
